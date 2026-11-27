@@ -2,5 +2,5 @@
 
 * Added functionality select trees (tree tab in TGC-Designer-Tools)
 * Windows exe is created with build.bat
-* Custom tgc\_definitions.py can be done with tgc\_tree\_selector With names.html (new build must be done)
+* Custom tgc_definitions.py can be done with tgc_tree_selector With names.html (new build is required)
 
