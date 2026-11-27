@@ -23,7 +23,7 @@ from tgc_visualizer import drawCourseAsImage
 import OSMTGC
 import OSM_LocalFile
 
-TGC_GUI_VERSION = "0.4.4"
+TGC_GUI_VERSION = "0.4.6"
 
 image_width = 500
 image_height = 500
