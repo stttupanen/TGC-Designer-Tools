@@ -453,7 +453,9 @@ def generate_lidar_heightmap(pc, img_points, sample_scale, output_dir_path, osm_
     # Need to flip to write to disk in standard image order
     imc = np.flip(imc, 0)
     printf("Saving mask as: " + str(output_dir_path) + '/mask.png')
-    cv2.imwrite(output_dir_path + '/mask.png', cv2.cvtColor(255.0*imc, cv2.COLOR_RGB2BGR)) # not sure why it needs to be 255 scaled, but also needs a differnt colorspace
+    # Scale to 0-255 and convert to 8-bit explicitly (PNG encoder doesn't take float images; avoids OpenCV's CV_8U fallback warning)
+    mask_u8 = np.clip(255.0*imc, 0, 255).astype(np.uint8)
+    cv2.imwrite(output_dir_path + '/mask.png', cv2.cvtColor(mask_u8, cv2.COLOR_RGB2BGR)) # needs a different colorspace (RGB -> BGR)
 
     # Prepare nice looking copy of intensity image to save
     high_res_visual = high_res_visual[lower_y:upper_y, lower_x:upper_x]

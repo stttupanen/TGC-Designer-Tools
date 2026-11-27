@@ -6,7 +6,8 @@ import math
 import numpy as np
 import overpy
 import time
-import overpass_with_headers
+import urllib.request
+import OSM_LocalFile
 
 
 import tgc_definitions
@@ -15,13 +16,43 @@ import tgc_definitions
 OSM_RETRIES_SHORT = 10       # for getOSMData()
 OSM_RETRIES_LONG  = 1000     # for addOSMToTGC()
 OSM_SLEEP_SECONDS  = 1.0      # seconds
+OSM_MIRROR_PAUSE_SECONDS = 2.0   # wait before trying the next mirror
+OSM_CYCLE_PAUSE_SECONDS  = 20.0  # wait after every mirror has failed once
 
+# Way tag keys the importer cares about (anything else is skipped in addOSMToTGC)
+OSM_WAY_KEYS = ["golf", "waterway", "building", "natural", "highway", "amenity"]
+
+
+# Overpass configuration
+# overpy sends requests with urllib's default "Python-urllib" User-Agent, which public Overpass
+# servers may throttle or reject. Identify this tool instead, and use HTTPS (overpy 0.7 defaults to http).
+OVERPASS_URLS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+]
+OVERPASS_URL = OVERPASS_URLS[1]
+OVERPASS_USER_AGENT = "TGC-Designer-Tools (https://github.com/dbaumgarten/TGC-Designer-Tools)"
+
+# overpy calls urllib.request.urlopen(), which uses the global opener, so installing one
+# with our User-Agent applies to every Overpass request without touching overpy itself.
+_overpass_opener = urllib.request.build_opener()
+_overpass_opener.addheaders = [("User-Agent", OVERPASS_USER_AGENT)]
+urllib.request.install_opener(_overpass_opener)
+
+def make_overpass():
+    op = overpy.Overpass(url=OVERPASS_URL)
+    # Don't let overpy re-hit a busy server itself; overpass_query_retry() rotates mirrors instead.
+    # Older overpy releases have no max_retry_count (it isn't a constructor argument there), so only set it if present.
+    if hasattr(op, "max_retry_count"):
+        op.max_retry_count = 0
+    return op
 
 status_print_duration = 1.0 # Print progress every N seconds
 
 spline_configuration = None
 
-# Wrapper to retry OSM when busy
+# Wrapper to retry OSM when busy; calls local override instead if enabled
 def overpass_query_retry(api, query, printf=print, name="OSM", max_retries=OSM_RETRIES_SHORT):
     """
     Minimal retry wrapper for Overpass queries:
@@ -30,8 +61,13 @@ def overpass_query_retry(api, query, printf=print, name="OSM", max_retries=OSM_R
       - waits a fixed 1s between attempts
       - returns None after final failure (caller decides what to do)
     """
+    if OSM_LocalFile.is_local_override_enabled():
+        return OSM_LocalFile.execute_local_override(api, query, printf, name)
+
     for attempt in range(1, max_retries + 1):
-        printf(f"[{name}] Attempt {attempt}/{max_retries} ...")
+        # Rotate through the mirrors so a busy server (502/504/429) doesn't get hammered repeatedly
+        api.url = OVERPASS_URLS[(attempt - 1) % len(OVERPASS_URLS)]
+        printf(f"[{name}] Attempt {attempt}/{max_retries} via {api.url} ...")
         try:
             return api.query(query)
         except Exception as e:
@@ -39,8 +75,10 @@ def overpass_query_retry(api, query, printf=print, name="OSM", max_retries=OSM_R
             if attempt == max_retries:
                 printf(f"[{name}] Gave up after {max_retries} attempts.")
                 return None
-            printf(f"[{name}] Retrying in {OSM_SLEEP_SECONDS:.0f}s ...")
-            time.sleep(OSM_SLEEP_SECONDS)
+            # Short pause when moving to the next mirror, longer once every mirror has failed (server load)
+            pause = OSM_MIRROR_PAUSE_SECONDS if attempt % len(OVERPASS_URLS) else OSM_CYCLE_PAUSE_SECONDS
+            printf(f"[{name}] Retrying in {pause:.0f}s ...")
+            time.sleep(pause)
 
 def overpass_retry_get_nodes(way_like, printf=print, name="way", max_retries=OSM_RETRIES_LONG):
     """
@@ -451,12 +489,18 @@ def newHole(userpar, points, course_version):
     return hole
 
 def getOSMData(bottom_lat, left_lon, top_lat, right_lon, printf=print):
-    op = overpass_with_headers.OverpassWithHeaders() # Adds header to solve 406 error
-
+    op = make_overpass()
     # Order is South, West, North, East
     coord_string = str(bottom_lat) + "," + str(left_lon) + "," + str(top_lat) + "," + str(right_lon)
 
-    query = "(node(" + coord_string + ");way(" + coord_string + ");rel(" + coord_string + "););out;" # Request both nodes and ways for the region of interest using a union
+    # Only request the feature types this tool actually reads (see addOSMToTGC / addOSMToImage), instead of
+    # every node/way/relation in the box. Recursing down (>) pulls in just the nodes those ways and relations
+    # need, which is far cheaper for the servers than "all nodes in the bounding box".
+    query = ("[out:xml][timeout:180];("
+             + "".join('way["' + k + '"](' + coord_string + ');' for k in OSM_WAY_KEYS)
+             + 'rel["golf"](' + coord_string + ');'
+             + 'node["natural"="tree"](' + coord_string + ');'
+             + ");(._;>;);out body;")
     printf("OpenStreetMap Overpass query (this may take multiple minutes): " + query)
 
     res = overpass_query_retry(op, query, printf=printf, name="getOSMData", max_retries=OSM_RETRIES_SHORT)

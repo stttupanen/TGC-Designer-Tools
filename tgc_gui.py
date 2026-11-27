@@ -1,3 +1,4 @@
+import numpy_compat # lets older NumPy load .npy files saved with NumPy 2 (fixes: No module named numpy._core)
 import tkinter as tk
 from tkinter import filedialog
 from tkinter import *
@@ -12,6 +13,7 @@ import numpy as np
 import numpy
 from PIL import Image, ImageTk
 import string
+import traceback
 
 import tgc_definitions
 import tgc_tools
@@ -19,8 +21,9 @@ import lidar_map_api
 import tgc_image_terrain
 from tgc_visualizer import drawCourseAsImage
 import OSMTGC
+import OSM_LocalFile
 
-TGC_GUI_VERSION = "0.4.6"
+TGC_GUI_VERSION = "0.4.4"
 
 image_width = 500
 image_height = 500
@@ -36,6 +39,10 @@ course_json = None
 
 scorecard = None
 inner_frame = None # Scorecard inner frame
+
+tree_settings = None # Tree Settings tab frame
+tree_settings_dict = {} # Values on the Tree Settings tab
+tree_category = {} # Tree type id -> (category IntVar [1 normal, 2 skinny, 3 none], size multiplier DoubleVar).  Rebuilt for each course
 course_version = -1
 
 def drawPlaceholder():
@@ -242,6 +249,7 @@ def getCourseDirectory(output):
                 course_name_var.set(course_json["name"])
                 course_version = getCourseVersion(course_json)    
                 drawCourse(course_json)
+                refreshTreeSettings()
         except:
             pass
 
@@ -308,6 +316,7 @@ def importCourseAction():
             course_name_var.set(course_json["name"])
             course_version = getCourseVersion(course_json)
             drawCourse(course_json)
+            refreshTreeSettings()
 
 def exportCourseAction():
     global root
@@ -579,8 +588,10 @@ def generateCourseFromLidar(options_entries_dict, printf):
     heightmap_dir_path = tk.filedialog.askdirectory(initialdir=root.filename, title="Select heightmap and mask files directory")
     if heightmap_dir_path:
         drawPlaceholder()
+        tree_stats = {}
         course_json = tgc_image_terrain.generate_course(course_json, heightmap_dir_path, options_dict=options_dict, 
-                printf=printf, course_version=course_version) 
+                printf=printf, course_version=course_version, tree_options=getTreeOptions(), tree_stats=tree_stats) 
+        updateTreeStats(tree_stats)
         if course_json is not None:
             drawCourse(course_json)
             printf("Done Rendering Course Preview")
@@ -620,13 +631,110 @@ def importOSMFile(options_entries_dict, printf):
             xml_data = f.read()
             printf("Loading OpenStreetMap Data from " + str(osm_file))
             drawPlaceholder()
+            tree_stats = {}
             course_json = tgc_image_terrain.generate_flat_course(course_json, xml_data, options_dict=options_dict, 
-                printf=printf, course_version=course_version)
+                printf=printf, course_version=course_version, tree_options=getTreeOptions(), tree_stats=tree_stats)
+            updateTreeStats(tree_stats)
             drawCourse(course_json)
             printf("Done Rendering Course Preview")
 
+# Tree Settings tab
+TREE_OPTION_KEYS = ["default_trees", "enforce_tgc_limit", "size_multiplier_all", "tree_min_height", "tree_max_height",
+                    "tree_min_radius", "tree_max_radius", "skinny_ratio"]
+
+def getTreeOptions():
+    # Snapshot the Tree Settings tab into plain values for tgc_image_terrain
+    options = {}
+    for key in TREE_OPTION_KEYS:
+        options[key] = tree_settings_dict[key].get()
+    options["tree_categories"] = {tree_id: v[0].get() for tree_id, v in tree_category.items()}
+    options["tree_scales"] = {tree_id: v[1].get() for tree_id, v in tree_category.items()}
+    return options
+
+def updateTreeStats(tree_stats):
+    # Show the size of the lidar trees that were just placed
+    if "count" in tree_stats:
+        tree_settings_dict["num_trees"].set("Lidar Tree Count:  " + str(tree_stats["count"]))
+    if "tallest" in tree_stats:
+        tallest = tree_stats["tallest"]
+        shortest = tree_stats["shortest"]
+        tree_settings_dict["tallest_tree"].set("Tallest Tree Height:  {:.1f} m / {:.1f} ft".format(tallest, tallest*3.28))
+        tree_settings_dict["shortest_tree"].set("Shortest Tree Height:  {:.1f} m / {:.1f} ft".format(shortest, shortest*3.28))
+
+def getTreeTypes(theme_id, version):
+    # Returns [(tree id, name, default category)] for the tree types of a theme
+    tree_types = []
+    if version >= 23:
+        if len(getattr(tgc_definitions, "trees_2k", [])) == 0:
+            return tree_types # 2K tree tables are empty or missing in tgc_definitions
+        normal = tgc_definitions.normal_trees_2k.get(theme_id, [])
+        skinny = tgc_definitions.skinny_trees_2k.get(theme_id, [])
+        for tree_id in sorted(set(normal) | set(skinny)):
+            if tree_id < len(tgc_definitions.trees_2k):
+                name = tgc_definitions.trees_2k[tree_id].split("/")[-1].replace("_", " ").replace("Desktop", "").replace("  ", " ").strip()
+                tree_types.append((tree_id, name, 1 if tree_id in normal else 2))
+    else:
+        normal = tgc_definitions.normal_trees.get(theme_id, [])
+        skinny = tgc_definitions.skinny_trees.get(theme_id, [])
+        for tree_id, name in enumerate(tgc_definitions.tree_names.get(theme_id, [])):
+            if name != "":
+                tree_types.append((tree_id, name, 1 if tree_id in normal else (2 if tree_id in skinny else 3)))
+    return tree_types
+
+def setStateRecursive(widget, state):
+    for child in widget.winfo_children():
+        try:
+            child.configure(state=state)
+        except tk.TclError:
+            pass # Not every widget has a state
+        setStateRecursive(child, state)
+
+def updateTreeSettingsState():
+    # The custom settings are only used when Use Default Settings is unchecked
+    state = "disabled" if tree_settings_dict["default_trees"].get() else "normal"
+    setStateRecursive(treeBottomFrame, state)
+    setStateRecursive(tree_table_frame, state)
+
+def add_treetype_settings(theme_id, version):
+    tree_settings_dict["theme_name"].set("Theme:  " + tgc_definitions.themes.get(theme_id, str(theme_id)).capitalize())
+
+    for child in tree_table_frame.winfo_children():
+        child.destroy()
+    tree_category.clear()
+
+    tree_types = getTreeTypes(theme_id, version)
+    if len(tree_types) == 0:
+        Label(tree_table_frame, text="No tree types listed for this theme", fg=check_fg, bg=bg_color).grid(row=0, column=0, sticky=SW)
+    else:
+        Label(tree_table_frame, text="Tree Type", fg=check_fg, bg=bg_color).grid(row=0, column=0, sticky=SW)
+        Label(tree_table_frame, text="Normal", fg=check_fg, bg=bg_color).grid(row=0, column=1, sticky=S, padx=5)
+        Label(tree_table_frame, text="Skinny", fg=check_fg, bg=bg_color).grid(row=0, column=2, sticky=S, padx=6)
+        Label(tree_table_frame, text="None", fg=check_fg, bg=bg_color).grid(row=0, column=3, sticky=S, padx=10)
+        Label(tree_table_frame, text="Size Multiplier", fg=check_fg, bg=bg_color).grid(row=0, column=4, columnspan=2, sticky=S, padx=10)
+        for row, (tree_id, name, default_category) in enumerate(tree_types, start=1):
+            category = tk.IntVar(value=default_category)
+            size = tk.DoubleVar(value=1.0)
+            tree_category[tree_id] = (category, size)
+            Label(tree_table_frame, text=name, fg=check_fg, bg=bg_color).grid(row=row, column=0, sticky=SW)
+            for column, value in ((1, 1), (2, 2), (3, 3)):
+                Radiobutton(tree_table_frame, value=value, variable=category, bg=bg_color).grid(row=row, column=column, sticky=S)
+            Scale(tree_table_frame, variable=size, from_=0.5, to_=1.5, resolution=0.1, orient=HORIZONTAL, bg=bg_color, bd=0, showvalue=0).grid(row=row, column=4)
+            Label(tree_table_frame, textvariable=size, fg=check_fg, bg=bg_color, width=4).grid(row=row, column=5, sticky=SW, padx=2)
+
+    updateTreeSettingsState()
+    tree_canvas.update_idletasks()
+    tree_canvas.configure(scrollregion=tree_canvas.bbox("all"))
+    tree_canvas.yview_moveto(0)
+
+def refreshTreeSettings():
+    # Never let a Tree Settings problem get in the way of loading a course
+    try:
+        add_treetype_settings(course_json["theme"], course_version)
+    except Exception:
+        traceback.print_exc()
+
 root = tk.Tk()
-root.geometry("800x600")
+root.geometry("960x700")
 
 style = ttk.Style()
 style.theme_create( "TabStyle", parent="alt", settings={
@@ -653,11 +761,13 @@ tools = ttk.Frame(nb, style='new.TFrame')
 lidar = ttk.Frame(nb, style='new.TFrame')
 course = ttk.Frame(nb, style='new.TFrame')
 scorecard = ttk.Frame(nb, style='new.TFrame')
+tree_settings = ttk.Frame(nb, style='new.TFrame')
 nb.pack(fill=BOTH, expand=1)
 nb.add(tools, text='Course Tools')
 nb.add(lidar, text='Process Lidar')
 nb.add(course, text='Import Terrain and Features')
 nb.add(scorecard, text="Scorecard")
+nb.add(tree_settings, text="Tree Settings")
 
 ## Tools Tab
 image_frame = Frame(tools, width=image_width, height=image_height)
@@ -868,6 +978,8 @@ coursebutton = Button(courseControlFrame, text="Select and Import Heightmap and 
 # Pack the controls frames, button at the top followed by the options
 coursebutton.pack(padx=10, pady=10)
 
+OSM_LocalFile.add_local_override_ui(courseControlFrame)
+
 # Other Course Options
 courseOptionsFrame = Frame(courseControlFrame, bg=tool_bg)
 courseSubFrame = Frame(courseOptionsFrame, bg=check_bg) # Not needed for anything here, but I like the look
@@ -924,5 +1036,92 @@ courseOptionsFrame.pack(side=LEFT, anchor=N, padx=5, fill=X, expand=True)
 # Pack the big frames side by side
 courseControlFrame.pack(side=LEFT, padx=5, pady=5, fill=tk.BOTH, expand=True)
 courseConsoleOutput.pack(side=LEFT, padx=5, pady=5, fill=tk.BOTH, expand=True)
+
+# Tree Settings Tab
+treeLeftFrame = Frame(tree_settings, bg=bg_color, relief=GROOVE)
+treeRightFrame = Frame(tree_settings, bg=bg_color, relief=GROOVE)
+
+# Tree Settings Options - set to default values initially
+tree_settings_dict["theme_name"] = tk.StringVar(value="Select or import a course to list its tree types")
+tree_settings_dict["num_trees"] = tk.StringVar(value="Lidar Tree Count:")
+tree_settings_dict["tallest_tree"] = tk.StringVar(value="Tallest Tree Height:")
+tree_settings_dict["shortest_tree"] = tk.StringVar(value="Shortest Tree Height:")
+tree_settings_dict["default_trees"] = tk.BooleanVar(value=True)
+tree_settings_dict["enforce_tgc_limit"] = tk.BooleanVar(value=True)
+tree_settings_dict["size_multiplier_all"] = tk.DoubleVar(value=1.0)
+tree_settings_dict["tree_min_height"] = tk.DoubleVar(value=10)
+tree_settings_dict["tree_max_height"] = tk.DoubleVar(value=70)
+tree_settings_dict["tree_min_radius"] = tk.DoubleVar(value=50)
+tree_settings_dict["tree_max_radius"] = tk.DoubleVar(value=150)
+tree_settings_dict["skinny_ratio"] = tk.DoubleVar(value=2.5)
+
+treeTopFrame = Frame(treeLeftFrame, bg=tool_bg)
+treeBottomFrame = Frame(treeLeftFrame, bg=bg_color)
+treeDataFrame = Frame(treeLeftFrame, bg=bg_color, highlightcolor="black", highlightthickness=1)
+
+Label(treeTopFrame, textvariable=tree_settings_dict["theme_name"], fg=text_fg, bg=tool_bg, pady=5).pack()
+default_setting = Checkbutton(treeTopFrame, text="Use Default Settings", variable=tree_settings_dict["default_trees"], command=updateTreeSettingsState, fg=check_fg, bg=check_bg)
+default_setting.pack()
+
+def treeSlider(row, label, key, from_, to_, resolution):
+    Label(treeBottomFrame, text=label, fg=check_fg, bg=bg_color).grid(row=row, column=0, sticky=SW, padx=2, pady=0)
+    Scale(treeBottomFrame, variable=tree_settings_dict[key], from_=from_, to_=to_, resolution=resolution, orient=HORIZONTAL, bg=bg_color, bd=0, showvalue=0).grid(row=row, column=1)
+    Label(treeBottomFrame, textvariable=tree_settings_dict[key], fg=check_fg, bg=bg_color, width=4).grid(row=row, column=2, sticky=SW, padx=2, pady=0)
+
+Checkbutton(treeBottomFrame, text="Enforce TGC Minimum Tree Size", variable=tree_settings_dict["enforce_tgc_limit"], fg=check_fg, bg=bg_color).grid(row=1, column=0, sticky=SW, padx=2, pady=0)
+
+treeSlider(3, "Tree Size Multiplier", "size_multiplier_all", 0.5, 2, 0.1)
+
+Label(treeBottomFrame, text="", bg=bg_color).grid(row=4, column=0)
+Label(treeBottomFrame, text="Tree Height Limits:", fg=check_fg, bg=bg_color).grid(row=5, column=0, sticky=SW, padx=2, pady=0)
+treeSlider(6, "Minimum Height (feet)", "tree_min_height", 1, 50, 1)
+treeSlider(7, "Maximum Height (feet)", "tree_max_height", 20, 150, 1)
+
+Label(treeBottomFrame, text="", bg=bg_color).grid(row=8, column=0)
+Label(treeBottomFrame, text="Tree Width Limits:", fg=check_fg, bg=bg_color).grid(row=9, column=0, sticky=SW, padx=2, pady=0)
+treeSlider(10, "Minimum Width (% of Std)", "tree_min_radius", 10, 100, 1)
+treeSlider(11, "Maximum Width (% of Std)", "tree_max_radius", 100, 200, 1)
+
+Label(treeBottomFrame, text="", bg=bg_color).grid(row=12, column=0)
+Label(treeBottomFrame, text="Normal/Skinny Tree Split (h/r ratio):", fg=check_fg, bg=bg_color).grid(row=13, column=0, sticky=SW, padx=2, pady=0)
+treeSlider(14, "\u2190 + Skinny Trees : + Normal Trees \u2192", "skinny_ratio", 1.0, 4.0, 0.1)
+
+Label(treeDataFrame, textvariable=tree_settings_dict["num_trees"], fg=check_fg, bg=bg_color, pady=3).pack()
+Label(treeDataFrame, textvariable=tree_settings_dict["shortest_tree"], fg=check_fg, bg=bg_color, pady=3).pack()
+Label(treeDataFrame, textvariable=tree_settings_dict["tallest_tree"], fg=check_fg, bg=bg_color, pady=3).pack()
+
+# Tree types are listed in a scrollable table because some themes have a lot of them
+tree_canvas = Canvas(treeRightFrame, bg=bg_color, highlightthickness=0, width=480)
+tree_scrollbar = Scrollbar(treeRightFrame, orient=VERTICAL, command=tree_canvas.yview)
+tree_canvas.configure(yscrollcommand=tree_scrollbar.set)
+tree_table_frame = Frame(tree_canvas, bg=bg_color)
+tree_canvas.create_window((0, 0), window=tree_table_frame, anchor=NW)
+tree_table_frame.bind("<Configure>", lambda e: tree_canvas.configure(scrollregion=tree_canvas.bbox("all")))
+
+def treeMouseWheel(event):
+    if event.num == 4:
+        tree_canvas.yview_scroll(-1, "units")
+    elif event.num == 5:
+        tree_canvas.yview_scroll(1, "units")
+    else:
+        tree_canvas.yview_scroll(int(-1*(event.delta/120)), "units")
+def treeBindWheel(event):
+    for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        tree_canvas.bind_all(sequence, treeMouseWheel)
+def treeUnbindWheel(event):
+    for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        tree_canvas.unbind_all(sequence)
+tree_canvas.bind("<Enter>", treeBindWheel)
+tree_canvas.bind("<Leave>", treeUnbindWheel)
+
+treeTopFrame.pack(side=TOP, padx=5, ipady=5, fill=tk.X, expand=False)
+treeBottomFrame.pack(side=TOP, padx=5, pady=8, fill=tk.BOTH, expand=True)
+treeDataFrame.pack(side=TOP, padx=5, ipady=5, fill=tk.X, expand=False)
+tree_scrollbar.pack(side=RIGHT, fill=Y)
+tree_canvas.pack(side=LEFT, fill=tk.BOTH, expand=True)
+treeLeftFrame.pack(side=LEFT, padx=5, pady=5, fill=tk.Y)
+treeRightFrame.pack(side=LEFT, padx=5, pady=5, fill=tk.BOTH, expand=True)
+
+updateTreeSettingsState() # Start with the default settings, which grays out the custom ones
 
 root.mainloop()

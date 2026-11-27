@@ -1,3 +1,4 @@
+import numpy_compat # lets older NumPy load .npy files saved with NumPy 2 (fixes: No module named numpy._core)
 import cv2
 import json
 import math

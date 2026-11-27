@@ -14,8 +14,8 @@ VSVersionInfo(
       StringTable(
         u"040904B0",
         [
-          StringStruct(u"CompanyName", u"Steve Hibbert"),
-          StringStruct(u"FileDescription", u"TGC-Designer-Tools (2025 community fork)"),
+          StringStruct(u"CompanyName", u"Simo Tapani"),
+          StringStruct(u"FileDescription", u"TGC-Designer-Tools (2026 community fork)"),
           StringStruct(u"FileVersion", u"0.4.6.0"),
           StringStruct(u"InternalName", u"TGC-Designer-Tools.exe"),
           StringStruct(u"OriginalFilename", u"TGC-Designer-Tools.exe"),

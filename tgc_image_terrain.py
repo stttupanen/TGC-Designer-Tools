@@ -1,3 +1,4 @@
+import numpy_compat # lets older NumPy load .npy files saved with NumPy 2 (fixes: No module named numpy._core)
 import cv2
 import itertools
 import json
@@ -43,7 +44,135 @@ def get_placed_object(course_version=-1):
     
     return output
 
-def get_trees(theme, tree_variety, trees, course_version=-1):
+def get_tree_height_factor(theme, tree_id, course_version=-1):
+    # Converts a real tree height in meters into TGC scale for one tree type.
+    # Only legacy (version 19) trees have per-type data.  Everything else uses a typical average.
+    if course_version < 23:
+        factors = tgc_definitions.tree_meters_to_tgc.get(theme, [])
+        if 0 <= tree_id < len(factors) and factors[tree_id] > 0:
+            return factors[tree_id]
+    return tgc_definitions.DEFAULT_TREE_METERS_TO_TGC
+
+def get_tree_group(tree_id, course_version=-1):
+    p = get_placed_object(course_version)
+    if course_version >= 23:
+        p['Key']['path'] = tgc_definitions.trees_2k[tree_id]
+    else:
+        p['Key']['category'] = 0
+        p['Key']['type'] = tree_id
+    return p
+
+def get_trees_custom(theme, tree_variety, trees, tree_options, tree_stats, course_version=-1):
+    # Tree Settings tab, "Use Default Settings" unchecked.
+    #   Lidar trees: lidar heights scaled by the size multipliers, limited to the height range, width scaled within the width range
+    #   OSM trees:   random height within the height range (OSM has no real tree sizes), width equal to height scale
+
+    # Real tree heights and radii of the input trees (OSM trees all share one generic size)
+    min_tree_radius = min(trees, key=lambda x: x[2])[2]
+    max_tree_radius = max(trees, key=lambda x: x[2])[2]
+    tree_radius_range = max_tree_radius - min_tree_radius
+    min_tree_height = min(trees, key=lambda x: x[3])[3]
+    max_tree_height = max(trees, key=lambda x: x[3])[3]
+    is_osm_tree = (max_tree_height - min_tree_height) < 0.1
+
+    # Settings, with heights in feet on the settings page and widths as a percent of the standard width
+    min_height = tree_options.get('tree_min_height', 10) / 3.28
+    max_height = tree_options.get('tree_max_height', 70) / 3.28
+    if min_height > max_height:
+        min_height, max_height = max_height, min_height
+    min_radius_scale = tree_options.get('tree_min_radius', 50) / 100.0
+    max_radius_scale = tree_options.get('tree_max_radius', 150) / 100.0
+    if min_radius_scale > max_radius_scale:
+        min_radius_scale, max_radius_scale = max_radius_scale, min_radius_scale
+    radius_scale_range = max_radius_scale - min_radius_scale
+    skinny_h_r_ratio = tree_options.get('skinny_ratio', 2.5)
+    size_multiplier_all = tree_options.get('size_multiplier_all', 1.0)
+    enforce_tgc_size = tree_options.get('enforce_tgc_limit', True)
+    categories = tree_options.get('tree_categories', {})  # tree id -> 1 normal, 2 skinny, 3 none
+    size_multipliers = tree_options.get('tree_scales', {})  # tree id -> size multiplier for just this tree type
+
+    # Get list of normal and skinny tree types based on selected options.
+    max_id = len(tgc_definitions.trees_2k) if course_version >= 23 else 1000000
+    if not tree_variety:
+        normal_tree_ids = [0]
+        skinny_tree_ids = []
+    else:
+        normal_tree_ids = sorted(i for i, c in categories.items() if c == 1 and 0 <= i < max_id)
+        skinny_tree_ids = sorted(i for i, c in categories.items() if c == 2 and 0 <= i < max_id)
+        if is_osm_tree:
+            # OSM trees have no height or width information to pick skinny trees with, so use all selected types
+            normal_tree_ids = sorted(normal_tree_ids + skinny_tree_ids)
+            skinny_tree_ids = []
+        if len(normal_tree_ids) == 0:
+            if len(skinny_tree_ids) == 0:  # No trees selected
+                normal_tree_ids = [0]
+            else:  # Only skinny trees selected
+                normal_tree_ids = skinny_tree_ids
+                skinny_tree_ids = []
+
+    # Make an group for each type of tree, even if they may not be used
+    normal_trees = [(i, get_tree_group(i, course_version)) for i in normal_tree_ids]
+    skinny_trees = [(i, get_tree_group(i, course_version)) for i in skinny_tree_ids]
+
+    for tree in trees:
+        easting, northing, r, h = tree
+        t = get_object_item(easting, northing, random.randrange(0, 359))
+
+        if len(skinny_trees) == 0 or r <= 0.0 or h / r < skinny_h_r_ratio:
+            tree_id, group = random.choice(normal_trees)
+        else:
+            tree_id, group = random.choice(skinny_trees)
+        multiplier = size_multiplier_all * size_multipliers.get(tree_id, 1.0)
+
+        # Tree Height Scale
+        if is_osm_tree:
+            h = random.uniform(min_height, max_height)
+        h = min(max(h * multiplier, min_height), max_height)
+        h_scale = h * get_tree_height_factor(theme, tree_id, course_version)
+        if enforce_tgc_size:
+            h_scale = max(h_scale, 0.5)
+        t['scale']['y'] = h_scale
+
+        # Tree Radius Scale
+        if is_osm_tree:
+            r_scale = h_scale
+        else:
+            if tree_radius_range > 0.01:
+                radius_fraction = (r - min_tree_radius) / tree_radius_range
+            else:
+                radius_fraction = 0.5  # All nearly same radius, use the middle of the range
+            r_scale = h_scale * (min_radius_scale + radius_scale_range * radius_fraction)
+        if enforce_tgc_size:
+            r_scale = max(r_scale, 0.5)
+        t['scale']['x'] = r_scale
+        t['scale']['z'] = r_scale
+        group['Value']['items'].append(t)
+
+    # Remove empty groups
+    output = []
+    for _, g in itertools.chain(normal_trees, skinny_trees):
+        if len(g['Value']['items']) > 0:
+            output.append(g)
+    return output
+
+def get_trees(theme, tree_variety, trees, course_version=-1, tree_options=None, tree_stats=None):
+    if len(trees) == 0:
+        return []
+    if course_version >= 23 and len(getattr(tgc_definitions, 'trees_2k', [])) == 0:
+        return [] # 2K tree tables are empty or missing in tgc_definitions, so there is nothing to place
+
+    # Report the real size of the input trees back to the Tree Settings tab.  OSM trees all share one generic size, so skip those
+    if tree_stats is not None:
+        tallest = max(trees, key=lambda x: x[3])[3]
+        shortest = min(trees, key=lambda x: x[3])[3]
+        if tallest - shortest >= 0.1:
+            tree_stats['tallest'] = tallest
+            tree_stats['shortest'] = shortest
+
+    # Tree Settings tab with "Use Default Settings" unchecked
+    if tree_options is not None and not tree_options.get('default_trees', True):
+        return get_trees_custom(theme, tree_variety, trees, tree_options, tree_stats, course_version)
+
     # Get possible trees for this theme.  User can't easily change theme after this
     # But it's easy to rerun the import tool
     # Default to the default tree 0 if empty or not found
@@ -129,7 +258,10 @@ def get_trees(theme, tree_variety, trees, course_version=-1):
             output.append(g)
     return output
 
-def get_lidar_trees(theme, tree_variety, lidar_trees, pc, mask, mask_pc, image_scale, course_version=-1):
+def get_lidar_trees(theme, tree_variety, lidar_trees, pc, mask, mask_pc, image_scale, course_version=-1, tree_options=None, tree_stats=None):
+    if tree_stats is not None:
+        tree_stats['count'] = len(lidar_trees)
+
     # Convert to TGC coordinates
     trees = []
     for tree in lidar_trees:
@@ -143,7 +275,7 @@ def get_lidar_trees(theme, tree_variety, lidar_trees, pc, mask, mask_pc, image_s
             x, y, z = pc.projToTGC(easting, northing, 0.0)
             trees.append((x, z, r, h))
 
-    return get_trees(theme, tree_variety, trees, course_version)
+    return get_trees(theme, tree_variety, trees, course_version, tree_options=tree_options, tree_stats=tree_stats)
 
 # Set various constants that we need
 def set_constants(course_json, flatten_fairways=False, flatten_greens=False, course_latitude=None, printf=print):
@@ -190,7 +322,7 @@ def set_constants(course_json, flatten_fairways=False, flatten_greens=False, cou
 
     return course_json
 
-def generate_course(course_json, heightmap_dir_path, options_dict={}, printf=print, course_version=-1):
+def generate_course(course_json, heightmap_dir_path, options_dict={}, printf=print, course_version=-1, tree_options=None, tree_stats=None):
     if course_version not in tgc_definitions.version_tags:
         print("invalid version")
         print(course_version)
@@ -284,7 +416,7 @@ def generate_course(course_json, heightmap_dir_path, options_dict={}, printf=pri
         # Need separate mask geopointcloud because pc is cropped
         mask_pc = GeoPointCloud()
         mask_pc.addFromImage(im, image_scale, read_dictionary['origin'], read_dictionary['projection'])
-        for o in get_lidar_trees(course_json['theme'], options_dict.get('tree_variety', False), read_dictionary['trees'], pc, mask, mask_pc, image_scale, course_version):
+        for o in get_lidar_trees(course_json['theme'], options_dict.get('tree_variety', False), read_dictionary['trees'], pc, mask, mask_pc, image_scale, course_version, tree_options=tree_options, tree_stats=tree_stats):
             course_json[obj_tag].append(o)
 
     # Download OpenStreetMaps Data for this smaller area
@@ -306,7 +438,7 @@ def generate_course(course_json, heightmap_dir_path, options_dict={}, printf=pri
 
         if len(osm_trees) > 0:
             printf("Adding trees from OpenStreetMap")
-            for o in get_trees(course_json['theme'], options_dict.get('tree_variety', False), osm_trees, course_version):
+            for o in get_trees(course_json['theme'], options_dict.get('tree_variety', False), osm_trees, course_version, tree_options=tree_options, tree_stats=tree_stats):
                 course_json[obj_tag].append(o)
 
     # Automatically adjust course elevation
@@ -317,7 +449,7 @@ def generate_course(course_json, heightmap_dir_path, options_dict={}, printf=pri
 
     return course_json
 
-def generate_flat_course(course_json, xml_data, options_dict={}, printf=print, course_version=-1):
+def generate_flat_course(course_json, xml_data, options_dict={}, printf=print, course_version=-1, tree_options=None, tree_stats=None):
     course_json, osm_trees = OSMTGC.addOSMFromXML(course_json, xml_data, options_dict=options_dict, printf=printf,
         course_version=course_version)
     if course_version not in tgc_definitions.version_tags:
@@ -329,7 +461,7 @@ def generate_flat_course(course_json, xml_data, options_dict={}, printf=print, c
 
     if len(osm_trees) > 0:
         printf("Adding trees from OpenStreetMap")
-        for o in get_trees(course_json['theme'], options_dict.get('tree_variety', False), osm_trees, course_version):
+        for o in get_trees(course_json['theme'], options_dict.get('tree_variety', False), osm_trees, course_version, tree_options=tree_options, tree_stats=tree_stats):
             course_json[obj_tag].append(o)
 
     return course_json
