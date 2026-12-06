@@ -585,6 +585,10 @@ def generateCourseFromLidar(options_entries_dict, printf):
     for key, entry in options_entries_dict.items():
         options_dict[key] = entry.get()
 
+    if options_dict.get('use_osm', True) and not OSM_LocalFile.get_selected_file():
+        alert("Select a local .OSM file first (Select .OSM File), or uncheck 'Import OpenStreetMap'.  OSM data is processed locally; nothing is downloaded.")
+        return
+
     heightmap_dir_path = tk.filedialog.askdirectory(initialdir=root.filename, title="Select heightmap and mask files directory")
     if heightmap_dir_path:
         drawPlaceholder()

@@ -285,7 +285,7 @@ def generate_lidar_previews(lidar_dir_path, sample_scale, output_dir_path, force
     if result:
         im = OSMTGC.addOSMToImage(result.ways, im, pc, sample_scale, printf=printf)
     else:
-        printf("OpenStreetMap download failed.  You won't see helpful OSM outlines or drawings on your preview or mask.")
+        printf("No local OpenStreetMap data loaded (use Select .OSM File).  You won't see helpful OSM outlines or drawings on your preview or mask.")
 
     # This is where MapQuest sat image was retrieved before the API switched to paid only
     origin_projected_coordinates = pc.origin

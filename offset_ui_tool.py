@@ -62,6 +62,9 @@ def getManualRegistrationError(visual, heightmap, image_scale, pc):
     lower_right_latlon = pc.enuToLatLon(*lower_right_enu)
     # Order is South, West, North, East
     result = OSMTGC.getOSMData(lower_right_latlon[0], upper_left_latlon[1], upper_left_latlon[0], lower_right_latlon[1])
+    if result is None:
+        print("No local OpenStreetMap data available; select a .OSM file first.")
+        return None
 
     # TODO Scale, Sharpen, and Increase Local Constrast for these images to get potentially easier results?
     image_dict = {}
